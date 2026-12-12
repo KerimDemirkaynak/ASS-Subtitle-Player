@@ -4,6 +4,12 @@
 
 const DEFAULTS = {
     isEnabled: true,
+    translationEnabled: false,
+    translationTrack: "primary",
+    subBackgroundOpacity: 0,
+    subBackgroundColor: "#000000",
+    subBackgroundOpacity2: 0,
+    subBackgroundColor2: "#000000",
     aspectMode: "auto",      // 'auto' | '16:9' | '4:3' | 'vertical'
     subSize: 100,            // %
     subOpacity: 100,         // %
@@ -43,7 +49,91 @@ const SITE_PRESETS = {
     "vimeo.com":        { subSize: 100, subColor: "#ffffff", subFont: "sans-serif", edgeBottom: 12 }
 };
 
+const PROFILE_STYLE_KEYS = ["subSize","subOpacity","subColor","borderColor","borderWidth","shadowLevel","subFont","edgeBottom","aspectMode","subBackgroundOpacity","subBackgroundColor","subBackgroundOpacity2","subBackgroundColor2"];
 let settings = JSON.parse(JSON.stringify(DEFAULTS));
+let baseStyle = {};
+
+// Optional translation of loaded subtitle cues. The original cue is never modified.
+let translationGeneration = 0;
+let translationCache = new Map();
+let translationPending = false;
+let translationNextPoll = 0;
+function resetTranslation() {
+    translationGeneration++;
+    translationCache = new Map();
+    translationPending = false;
+    translationNextPoll = 0;
+}
+function translationApplies(secondary) {
+    return settings.translationEnabled === true && (settings.translationTrack === "both" ||
+        settings.translationTrack === (secondary ? "secondary" : "primary"));
+}
+function plainCue(text) {
+    const doc = new DOMParser().parseFromString(text.replace(/\n/g, "<br>"), "text/html");
+    doc.querySelectorAll("br").forEach(n => n.replaceWith("\n"));
+    doc.querySelectorAll("script,style").forEach(n => n.remove());
+    return doc.body.textContent.trim();
+}
+function cueText(cue, secondary) {
+    if (!translationApplies(secondary)) return cue.text;
+    const value = translationCache.get(cue.text);
+    if (!value || !value.text) return cue.text;
+    // Translated output is plain text, not HTML supplied by a translation service.
+    return value.text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function queueTranslation(t) {
+    if (settings.translationEnabled !== true || translationPending || Date.now() < translationNextPoll) return;
+    translationNextPoll = Date.now() + 400;
+    const wanted = [];
+    const add = cues => {
+        for (const cue of cues) {
+            if (cue.end >= t && cue.start <= t + 20 && !translationCache.has(cue.text)) wanted.push(cue);
+        }
+    };
+    if (translationApplies(false)) add(parsedSubtitles);
+    if (settings.dualEnabled && translationApplies(true)) add(parsedSubtitles2);
+    wanted.sort((a,b) => a.start - b.start);
+    const unique = [...new Map(wanted.map(c => [c.text, c])).values()].slice(0, 12);
+    const jobs = unique.map(c => ({ key: c.text, text: plainCue(c.text) })).filter(c => c.text);
+    for (const c of unique) if (!jobs.some(j => j.key === c.text)) translationCache.set(c.text, {text: ""});
+    if (!jobs.length) return;
+    const generation = translationGeneration;
+    translationPending = true;
+    Promise.resolve().then(() => chrome.runtime.sendMessage({type: "ASP_TRANSLATE", lines: jobs.map(j => j.text)}))
+        .then(response => {
+            if (generation !== translationGeneration || !settings.translationEnabled) return;
+            if (!response || !response.ok || !Array.isArray(response.out) || response.out.length !== jobs.length) {
+                throw new Error(response && response.error || "Translation failed");
+            }
+            jobs.forEach((job,i) => translationCache.set(job.key, {text: typeof response.out[i] === "string" ? response.out[i] : ""}));
+            while (translationCache.size > 5000) translationCache.delete(translationCache.keys().next().value);
+        }).catch(() => {
+            if (generation === translationGeneration && settings.translationEnabled && settings.isEnabled) {
+                translationNextPoll = Date.now() + 15000;
+                showToast(tr("translation_failed"));
+            }
+        }).finally(() => {
+            if (generation === translationGeneration) translationPending = false;
+        });
+}
+function backgroundAlpha(secondary) {
+    return Math.min(100, Math.max(0, Number(secondary ? settings.subBackgroundOpacity2 : settings.subBackgroundOpacity) || 0)) / 100;
+}
+function decorateSubtitle(container, secondary) {
+    const alpha = backgroundAlpha(secondary);
+    if (!alpha || !container.textContent.trim()) return;
+    const color = secondary ? settings.subBackgroundColor2 : settings.subBackgroundColor;
+    const hex = /^#[0-9a-f]{6}$/i.test(color) ? color.slice(1) : "000000";
+    const rgb = [0,2,4].map(i => parseInt(hex.slice(i,i+2), 16));
+    const bg = document.createElement("span");
+    const fg = document.createElement("span");
+    bg.style.cssText = `display:inline; background-color: rgba(${rgb.join(",")}, ${alpha}); padding: 0 .18em; box-decoration-break: clone; -webkit-box-decoration-break: clone;`;
+    fg.style.opacity = Math.max(0, Math.min(1, Number(secondary ? settings.subOpacity2 : settings.subOpacity) / 100));
+    while (container.firstChild) fg.appendChild(container.firstChild);
+    bg.appendChild(fg);
+    container.appendChild(bg);
+}
+
 
 let activeVideo = null;
 let customSubContainer = null;   
@@ -61,6 +151,7 @@ function tr(key, vars) { return i18nText(key, settings.uiLang, vars); }
 function loadSettings(callback) {
     chrome.storage.local.get(Object.keys(DEFAULTS), (data) => {
         settings = Object.assign({}, DEFAULTS, data);
+        baseStyle = Object.fromEntries(PROFILE_STYLE_KEYS.filter(k => data[k] !== undefined).map(k => [k, data[k]]));
         applySitePreset();
         if (callback) callback();
     });
@@ -68,39 +159,85 @@ function loadSettings(callback) {
 
 function applySitePreset() {
     const host = location.hostname.replace(/^www\./, "");
-    const presetKey = Object.keys(SITE_PRESETS).find(k => host.endsWith(k));
+    const presetKey = Object.keys(SITE_PRESETS).find(k => host === k || host.endsWith("." + k));
     const userOverride = settings.siteProfiles && settings.siteProfiles[host];
+    for (const key of PROFILE_STYLE_KEYS) settings[key] = baseStyle[key] ?? DEFAULTS[key];
     if (userOverride) {
-        Object.assign(settings, userOverride);
+        for (const key of PROFILE_STYLE_KEYS) if (userOverride[key] !== undefined && userOverride[key] !== null) settings[key] = userOverride[key];
     } else if (presetKey && !settings._userTouchedStyle) {
-        Object.assign(settings, SITE_PRESETS[presetKey]);
+        for (const [key,value] of Object.entries(SITE_PRESETS[presetKey])) if (!(key in baseStyle)) settings[key] = value;
     }
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local") return;
+    if (changes.tl || changes.translationEnabled || changes.translationTrack || changes.isEnabled || changes.dualEnabled) resetTranslation();
     let styleTouched = false;
+    let removedAny = false;
     Object.keys(changes).forEach(key => {
         if (key in DEFAULTS) {
-            settings[key] = changes[key].newValue;
+            const nv = changes[key].newValue;
+            if (PROFILE_STYLE_KEYS.includes(key)) { if (nv === undefined) delete baseStyle[key]; else baseStyle[key] = nv; }
+            if (nv === undefined) {
+                // Key was deleted (e.g. "Reset all settings") -> back to its default
+                settings[key] = JSON.parse(JSON.stringify(DEFAULTS[key]));
+                removedAny = true;
+            } else {
+                settings[key] = nv;
+            }
             if (["subSize","subOpacity","subColor","borderColor","borderWidth",
                  "shadowLevel","subFont","edgeBottom","aspectMode","positionTop",
                  "subColor2","subSize2","subOpacity2","subFont2","borderColor2",
-                 "borderWidth2","shadowLevel2","dualGap"].includes(key)) {
+                 "borderWidth2","shadowLevel2","dualGap","subBackgroundOpacity","subBackgroundColor","subBackgroundOpacity2","subBackgroundColor2"].includes(key)) {
                 styleTouched = true;
             }
         }
     });
+    if (changes.siteProfiles || removedAny) {
+        settings._userTouchedStyle = false;
+        applySitePreset();
+        styleTouched = true;
+    }
     if (styleTouched) { updateSubStyle(); updateSubStyle2(); }
 });
 
 loadSettings();
 
+// Runs fn and tells the popup it worked ({ok:true}) or really failed (E104).
+// Only the frame that owns the <video> answers, so empty frames can never
+// produce a false error. alwaysRun=true keeps the old behaviour of running fn
+// in every frame (frames without a video just stay silent).
+function runAndAck(sendResponse, fn, alwaysRun) {
+    const hasVideo = !!document.querySelector("video");
+    if (!hasVideo && !alwaysRun) return;
+    let err = null;
+    try { fn(); } catch (e) { err = e; }
+    if (!hasVideo) return;
+    try {
+        sendResponse(err
+            ? { ok: false, code: "E104", detail: String((err && err.message) || err).slice(0, 120) }
+            : { ok: true });
+    } catch (e) { /* popup already gone */ }
+}
+
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     switch (request.type) {
         case "SHOW_PICKER_UI":
-            if (document.querySelector("video")) injectFilePickerUI(request.target || "primary");
+            if (document.querySelector("video")) {
+                runAndAck(sendResponse, () => openPicker(request.target || "primary"));
+            }
             break;
+        case "SHOW_PICKER_TOP": {
+            // Asked (via background) by a video iframe to show the picker in the top page
+            if (window !== window.top) break;
+            const fsEl = getFullscreenElement();
+            if (fsEl && /^(IFRAME|VIDEO)$/i.test(fsEl.tagName)) { sendResponse({ ok: false }); break; }
+            try {
+                injectFilePickerUI(request.target || "primary");
+                sendResponse({ ok: true });
+            } catch (e) { sendResponse({ ok: false }); }
+            break;
+        }
         case "TOGGLE_EXTENSION":
             settings.isEnabled = request.isEnabled;
             break;
@@ -129,7 +266,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             settings.delaySeconds = request.value;
             break;
         case "BAKE_DELAY":
-            bakeDelay();
+            bakeDelay(request.value);
             break;
         case "RESET_DELAY":
             settings.delaySeconds = 0;
@@ -142,13 +279,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             if (!settings.dualEnabled && customSubContainer2) customSubContainer2.style.display = "none";
             break;
         case "LOAD_SUBTITLE_TEXT":
-            loadSubtitleFromText(request.text, request.ext, request.name, request.target || "primary");
+            if (getActiveVideo()) runAndAck(sendResponse, () => {
+                if (!loadSubtitleFromText(request.text, request.ext, request.name, request.target || "primary")) throw new Error("Invalid or empty subtitle file");
+            });
             break;
         case "LOAD_LAST_SUBTITLE":
-            restoreLastSubtitle(request.target || "primary");
+            runAndAck(sendResponse, () => { if (!restoreLastSubtitle(request.target || "primary")) throw new Error(tr("subtitle_invalid")); });
             break;
         case "START_AUTO_SYNC":
-            startAutoSyncEstimate();
+            runAndAck(sendResponse, () => startAutoSyncEstimate(), true);
             break;
         case "SET_LANG":
             settings.uiLang = request.lang === "tr" ? "tr" : "en";
@@ -174,7 +313,8 @@ function getFullscreenElement() {
 function ensureContainerParent(container) {
     if (!container) return;
     const fsEl = getFullscreenElement();
-    const desiredParent = fsEl || document.body;
+    const desiredParent = fsEl || document.body || document.documentElement;
+    if (!desiredParent) return;
     if (container.parentNode !== desiredParent) {
         try { desiredParent.appendChild(container); } catch (e) { /* ignore */ }
     }
@@ -221,14 +361,16 @@ function showToast(msg) {
             border: 1px solid #388e3c;
             text-align: center;
         `;
-        document.body.appendChild(toast);
+        const parent = document.body || document.documentElement;
+        if (!parent) return;
+        parent.appendChild(toast);
     }
     
     ensureContainerParent(toast);
     toast.innerText = msg;
     
     if (activeVideo) {
-        const rect = activeVideo.getBoundingClientRect();
+        const rect = getVideoContentRect(activeVideo);
         const centerX = rect.left + rect.width / 2;
         const topY = rect.top + rect.height * 0.15;
         toast.style.left = `${centerX}px`;
@@ -247,18 +389,59 @@ function showToast(msg) {
     toast.hideTimeout = setTimeout(() => { toast.style.opacity = "0"; }, 2500);
 }
 
+// Show the file picker in the TOP page (top-right of the browser viewport) instead of
+// inside a small video iframe. If we are the top frame, or this frame is fullscreen
+// (only its own content is visible then), or the relay fails, show it right here.
+function openPicker(target) {
+    const showHere = () => injectFilePickerUI(target);
+    if (window === window.top || getFullscreenElement()) { showHere(); return; }
+    try {
+        chrome.runtime.sendMessage({ type: "OPEN_PICKER_TOP", target }, (res) => {
+            if (chrome.runtime.lastError || !res || !res.ok) showHere();
+        });
+    } catch (e) { showHere(); }
+}
+
+function readSubtitleFile(file, onText) {
+    const reader = new FileReader();
+    reader.onload = () => {
+        const bytes = new Uint8Array(reader.result);
+        let text;
+        if (bytes[0] === 0xff && bytes[1] === 0xfe) text = new TextDecoder("utf-16le").decode(bytes);
+        else if (bytes[0] === 0xfe && bytes[1] === 0xff) text = new TextDecoder("utf-16be").decode(bytes);
+        else { try { text = new TextDecoder("utf-8", {fatal:true}).decode(bytes); }
+            catch (_) { text = new TextDecoder("windows-1254").decode(bytes); } }
+        onText(text);
+    };
+    reader.onerror = () => showToast(tr("subtitle_invalid"));
+    reader.readAsArrayBuffer(file);
+}
+
 function injectFilePickerUI(target) {
     let existing = document.getElementById("ass-ext-floating-picker");
     if (existing) existing.remove();
 
+    // Shadow DOM host: the page's own CSS (box-sizing, font-size, input/button rules,
+    // line-height, zoom etc.) can't leak in, so the picker looks identical on every site.
+    const host = document.createElement("div");
+    host.id = "ass-ext-floating-picker";
+    host.style.cssText = "all: initial; position: fixed; top: 20px; right: 20px; z-index: 2147483647; display: block;";
+    const shadow = host.attachShadow({ mode: "open" });
+    const css = document.createElement("style");
+    css.textContent = `
+        :host { all: initial; }
+        * { box-sizing: border-box; margin: 0; letter-spacing: normal; text-transform: none;
+            font-family: 'Segoe UI', Roboto, Arial, sans-serif; line-height: 1.35; }
+        input, button { font-family: inherit; }
+    `;
+    shadow.appendChild(css);
+
     const container = document.createElement("div");
-    container.id = "ass-ext-floating-picker";
     container.style.cssText = `
-        position: fixed; top: 20px; right: 20px; z-index: 2147483647;
         background: rgba(22, 22, 22, 0.97); padding: 15px; border-radius: 10px;
         box-shadow: 0 4px 20px rgba(0,0,0,0.7); border: 1px solid #3a3a3a;
-        display: flex; flex-direction: column; gap: 10px; font-family: 'Segoe UI', sans-serif;
-        color: white; width: 260px;
+        display: flex; flex-direction: column; gap: 10px;
+        color: white; width: 260px; max-width: calc(100vw - 40px); font-size: 14px;
     `;
 
     const title = document.createElement("div");
@@ -272,23 +455,28 @@ function injectFilePickerUI(target) {
     const fileInput = document.createElement("input");
     fileInput.type = "file";
     fileInput.accept = ".ass,.ssa,.srt";
-    fileInput.style.cssText = "color: white; font-size: 12px; cursor: pointer;";
+    fileInput.style.cssText = "color: white; font-size: 12px; cursor: pointer; width: 100%;";
 
     const closeBtn = document.createElement("button");
     closeBtn.innerText = tr("picker_cancel");
     closeBtn.style.cssText = "background: #d32f2f; color: white; border: none; padding: 6px; border-radius: 4px; cursor: pointer; font-weight: bold; margin-top: 5px;";
-    closeBtn.onclick = () => container.remove();
+    closeBtn.onclick = () => host.remove();
 
     const handleFile = (file) => {
         if (!file) return;
         const extension = file.name.split(".").pop().toLowerCase();
-        const reader = new FileReader();
-        reader.onload = (event) => {
-            loadSubtitleFromText(event.target.result, extension, file.name, target);
-            container.remove();
-        };
-        const encoding = (extension === "srt") ? "utf-8" : "windows-1254";
-        reader.readAsText(file, encoding);
+        if (!["srt", "ass", "ssa"].includes(extension)) return;
+        readSubtitleFile(file, text => {
+            if (document.querySelector("video")) {
+                if (!loadSubtitleFromText(text, extension, file.name, target)) { showToast(tr("subtitle_invalid")); return; }
+            } else {
+                // This (top) frame has no video: let the background hand the text to the video frame
+                try {
+                    chrome.runtime.sendMessage({ type: "RELAY_SUBTITLE", text, ext: extension, name: file.name, target });
+                } catch (e) { /* ignore */ }
+            }
+            host.remove();
+        });
     };
 
     fileInput.onchange = (e) => handleFile(e.target.files[0]);
@@ -305,7 +493,10 @@ function injectFilePickerUI(target) {
     container.appendChild(dropHint);
     container.appendChild(fileInput);
     container.appendChild(closeBtn);
-    document.body.appendChild(container);
+    shadow.appendChild(container);
+    const fsHost = getFullscreenElement();
+    const mountHost = (fsHost && !/^(IFRAME|VIDEO)$/i.test(fsHost.tagName)) ? fsHost : document.documentElement;
+    if (mountHost) mountHost.appendChild(host);
 }
 
 document.addEventListener("dragover", (e) => {
@@ -319,12 +510,11 @@ document.addEventListener("drop", (e) => {
     const ext = file.name.split(".").pop().toLowerCase();
     if (!["ass","ssa","srt"].includes(ext)) return;
     e.preventDefault();
-    const reader = new FileReader();
-    reader.onload = (event) => loadSubtitleFromText(event.target.result, ext, file.name, "primary");
-    reader.readAsText(file, ext === "srt" ? "utf-8" : "windows-1254");
+    readSubtitleFile(file, text => { if (!loadSubtitleFromText(text, ext, file.name, "primary")) showToast(tr("subtitle_invalid")); });
 });
 
 function loadSubtitleFromText(text, extension, name, target) {
+    if (typeof text !== "string" || !["srt", "ass", "ssa"].includes(extension)) return false;
     let subs;
     if (extension === "srt") {
         subs = parseSRT(text);
@@ -339,7 +529,9 @@ function loadSubtitleFromText(text, extension, name, target) {
             playResY = result.resY;
         }
     }
-    if (subs.length === 0) return;
+    subs = subs.filter(c => Number.isFinite(c.start) && Number.isFinite(c.end) && c.end >= c.start && c.text.trim());
+    if (subs.length === 0) return false;
+    resetTranslation();
 
     if (target === "secondary") {
         parsedSubtitles2 = subs;
@@ -349,6 +541,7 @@ function loadSubtitleFromText(text, extension, name, target) {
     } else {
         parsedSubtitles = subs;
         settings.delaySeconds = 0;
+        chrome.storage.local.set({delaySeconds: 0});
         settings.lastSubtitle = { name, ext: extension, content: text };
         chrome.storage.local.set({ lastSubtitle: settings.lastSubtitle });
         showToast(tr("toast_sub_loaded"));
@@ -356,33 +549,32 @@ function loadSubtitleFromText(text, extension, name, target) {
 
     const video = getActiveVideo();
     if (video) {
+        activeVideo = video;
         if (target === "secondary") initContainer2(video); else initContainer(video);
         ensureSyncLoop(video);
     }
+    return true;
 }
 
 function restoreLastSubtitle(target) {
+    if (!getActiveVideo()) return false;
     const stored = target === "secondary" ? settings.lastSubtitle2 : settings.lastSubtitle;
-    if (!stored) return;
-    loadSubtitleFromText(stored.content, stored.ext, stored.name, target);
+    if (!stored) return false;
+    return loadSubtitleFromText(stored.content, stored.ext, stored.name, target);
 }
 
 function parseSRT(data) {
     const subs = [];
-    const blocks = data.trim().split(/\r?\n\r?\n/);
-    const tToS = (t) => {
-        const p = t.trim().replace(",", ".").split(":");
-        return (parseFloat(p[0]) * 3600) + (parseFloat(p[1]) * 60) + parseFloat(p[2]);
-    };
-    blocks.forEach(block => {
-        const lines = block.split(/\r?\n/);
-        if (lines.length >= 3) {
-            const timeRange = lines[1].split(" --> ");
-            if (timeRange.length === 2) {
-                subs.push({ start: tToS(timeRange[0]), end: tToS(timeRange[1]), text: lines.slice(2).join("\n").trim() });
-            }
-        }
-    });
+    const time = s => { const m = s.match(/^(\d+):(\d{2}):(\d{2})[,.](\d{1,3})$/); return m && +m[2] < 60 && +m[3] < 60 ? +m[1]*3600 + +m[2]*60 + +m[3] + Number("0."+m[4]) : NaN; };
+    for (const block of data.replace(/^\uFEFF/, "").replace(/\r\n?/g,"\n").trim().split(/\n[\t ]*\n/)) {
+        const lines = block.split("\n");
+        const i = lines.findIndex(l => l.includes("-->"));
+        if (i < 0 || i > 1) continue;
+        const m = lines[i].trim().match(/^(\S+)\s*-->\s*(\S+)/);
+        if (!m) continue;
+        const start = time(m[1]), end = time(m[2]), text = lines.slice(i+1).join("\n").trim();
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start && text) subs.push({start,end,text});
+    }
     return subs;
 }
 
@@ -432,6 +624,7 @@ function parseASS(assText) {
     const lines = assText.split("\n");
     let subs = [];
     let resX = 384, resY = 288; // ASS spec defaults
+    let foundResX = false, foundResY = false;
     const styles = {};           // styleName -> { alignment }
     let styleFormatFields = [];  // column order from Style Format line
     let currentSection = "";
@@ -453,9 +646,9 @@ function parseASS(assText) {
 
         // [Script Info] - PlayResX / PlayResY
         const resXMatch = trimmed.match(/^PlayResX\s*:\s*(\d+)/i);
-        if (resXMatch) { resX = parseInt(resXMatch[1], 10); return; }
+        if (resXMatch) { resX = parseInt(resXMatch[1], 10); foundResX = true; return; }
         const resYMatch = trimmed.match(/^PlayResY\s*:\s*(\d+)/i);
-        if (resYMatch) { resY = parseInt(resYMatch[1], 10); return; }
+        if (resYMatch) { resY = parseInt(resYMatch[1], 10); foundResY = true; return; }
 
         // [V4+ Styles] or [V4 Styles] - parse Format and Style lines
         if (currentSection.includes("styles")) {
@@ -467,11 +660,18 @@ function parseASS(assText) {
                 const values = trimmed.substring(6).split(",").map(s => s.trim());
                 const nameIdx = styleFormatFields.indexOf("name");
                 const alignIdx = styleFormatFields.indexOf("alignment");
+                const fsIdx = styleFormatFields.indexOf("fontsize");
+                const isLegacySSA = currentSection.includes("v4 styles") && !currentSection.includes("v4+");
                 if (nameIdx >= 0 && nameIdx < values.length) {
+                    let styleAlign = (alignIdx >= 0 && alignIdx < values.length)
+                        ? parseInt(values[alignIdx], 10) || 2
+                        : 2;
+                    if (isLegacySSA) styleAlign = ssaToAn[styleAlign] || 2;
                     styles[values[nameIdx]] = {
-                        alignment: (alignIdx >= 0 && alignIdx < values.length)
-                            ? parseInt(values[alignIdx], 10) || 2
-                            : 2
+                        alignment: styleAlign,
+                        fontSize: (fsIdx >= 0 && fsIdx < values.length)
+                            ? (parseFloat(values[fsIdx]) || null)
+                            : null
                     };
                 }
                 return;
@@ -500,19 +700,66 @@ function parseASS(assText) {
                         alignment = ssaToAn[parseInt(aMatch[1], 10)] || 2;
                     }
                 }
+                const styleName = parts[3] ? parts[3].trim() : "";
                 // Fall back to style's alignment, then default (2 = bottom-center)
                 if (alignment === null) {
-                    const styleName = parts[3] ? parts[3].trim() : "";
                     alignment = (styles[styleName] && styles[styleName].alignment) || 2;
                 }
+                // Font size in PlayRes units: \fs override first, else the style's Fontsize.
+                // (\fs followed directly by digits, so \fscx / \fsp are not matched)
+                let fontSize = null;
+                const fsMatch = text.match(/\\fs(\d+(?:\.\d+)?)/);
+                if (fsMatch) fontSize = parseFloat(fsMatch[1]);
+                else if (styles[styleName] && styles[styleName].fontSize) fontSize = styles[styleName].fontSize;
 
                 // Convert supported ASS formatting to HTML, strip unsupported tags
                 text = convertASSFormattingToHTML(text);
-                subs.push({ start: tToS(parts[1]), end: tToS(parts[2]), text, pos, alignment });
+                subs.push({ start: tToS(parts[1]), end: tToS(parts[2]), text, pos, alignment, fontSize });
             }
         }
     });
+    // Only one PlayRes given: derive the other one the way libass does (4:3)
+    if (foundResX && !foundResY) resY = Math.round(resX * 3 / 4);
+    else if (foundResY && !foundResX) resX = Math.round(resY * 4 / 3);
+    // Guard against 0 / nonsense values so we never divide by zero later
+    if (!(resX > 0)) resX = 384;
+    if (!(resY > 0)) resY = 288;
     return { subs, resX, resY };
+}
+
+// Style one overlay entry (positioned / non-default alignment) like a real ASS renderer:
+//  - font size = ASS font size (PlayRes units) scaled by video height / PlayResY
+//    (still multiplied by the user's size slider)
+//  - \pos is the anchor point of the text box according to the alignment (\an),
+//    not always its bottom-centre; the box is also limited so it can't leave the video
+function styleOverlayEntry(div, entry, rect, resX, resY, sizePercent) {
+    let fontCss = "";
+    const isSpecial = !!entry.pos || (entry.alignment && entry.alignment !== 2);
+    if (isSpecial && entry.fontSize && resY > 0 && rect.height > 0) {
+        const px = entry.fontSize * (rect.height / resY) * ((sizePercent || 100) / 100);
+        fontCss = `font-size: ${Math.max(8, px).toFixed(2)}px; `;
+    }
+    if (!entry.pos) {
+        div.style.cssText = getAlignmentCSS(entry.alignment) + fontCss;
+        return;
+    }
+    const a = entry.alignment || 2;
+    const col = [1,4,7].includes(a) ? "left" : ([3,6,9].includes(a) ? "right" : "center");
+    const row = a <= 3 ? "bottom" : (a <= 6 ? "middle" : "top");
+    const x = (entry.pos.x / resX) * rect.width;
+    const y = (entry.pos.y / resY) * rect.height;
+    const tx = col === "left" ? "0" : (col === "right" ? "-100%" : "-50%");
+    const ty = row === "top" ? "0" : (row === "bottom" ? "-100%" : "-50%");
+    let maxW = col === "left" ? rect.width - x : (col === "right" ? x : 2 * Math.min(x, rect.width - x));
+    maxW = Math.max(rect.width * 0.15, Math.min(maxW, rect.width * 0.98));
+    div.style.cssText = `
+        position: absolute;
+        left: ${x}px; top: ${y}px;
+        transform: translate(${tx}, ${ty});
+        width: max-content; max-width: ${maxW}px;
+        white-space: pre-wrap; text-align: ${col};
+        ${fontCss}
+    `;
 }
 
 // Convert ASS \an alignment (numpad layout) to CSS absolute positioning
@@ -550,8 +797,8 @@ function adjustDelay(delta) {
     broadcastDelay();
 }
 
-function bakeDelay() {
-    const d = settings.delaySeconds;
+function bakeDelay(value) {
+    const d = Number.isFinite(value) ? value : settings.delaySeconds;
     if (d === 0) return;
     parsedSubtitles.forEach(c => { c.start += d; c.end += d; });
     parsedSubtitles2.forEach(c => { c.start += d; c.end += d; });
@@ -568,7 +815,7 @@ function convertFps(fromFps, toFps) {
 }
 
 function broadcastDelay() {
-    chrome.runtime.sendMessage({ type: "DELAY_CHANGED", value: settings.delaySeconds }).catch(() => {});
+    try { chrome.runtime.sendMessage({ type: "DELAY_CHANGED", value: settings.delaySeconds }).catch(() => {}); } catch (_) {}
 }
 
 window.addEventListener("keydown", (e) => {
@@ -612,6 +859,8 @@ function watchForVideoChanges() {
         if (currentUrl !== lastPageUrl) {
             lastPageUrl = currentUrl;
             if (!settings.autoRestoreLastSubtitle) {
+                resetTranslation();
+                lastPrimaryRenderedHeight = 0;
                 parsedSubtitles = [];
                 parsedSubtitles2 = [];
                 if (customSubContainer) { customSubContainer.innerHTML = ""; customSubContainer.style.display = "none"; }
@@ -622,15 +871,14 @@ function watchForVideoChanges() {
         if (v && v !== activeVideo) {
             activeVideo = v;
             
-            if (parsedSubtitles.length > 0 || (settings.autoRestoreLastSubtitle && settings.lastSubtitle)) initContainer(v);
-            if (parsedSubtitles2.length > 0 || (settings.autoRestoreLastSubtitle && settings.lastSubtitle2)) initContainer2(v);
-            
-            if (parsedSubtitles.length === 0 && settings.autoRestoreLastSubtitle && settings.lastSubtitle) {
-                restoreLastSubtitle("primary");
-            }
-            ensureSyncLoop(v);
+            if (parsedSubtitles.length) initContainer(v);
+            else if (settings.autoRestoreLastSubtitle && settings.lastSubtitle) restoreLastSubtitle("primary");
+            if (parsedSubtitles2.length) initContainer2(v);
+            else if (settings.autoRestoreLastSubtitle && settings.lastSubtitle2) restoreLastSubtitle("secondary");
+            if (parsedSubtitles.length || parsedSubtitles2.length) ensureSyncLoop(v);
         } else if (!v && activeVideo) {
             activeVideo = null;
+            hideSubtitleContainers();
         }
     }, 800);
 }
@@ -638,42 +886,70 @@ watchForVideoChanges();
 
 function tryInitialAutoRestore() {
     const v = getActiveVideo();
-    if (v && settings.autoRestoreLastSubtitle && settings.lastSubtitle && parsedSubtitles.length === 0) {
+    if (v && settings.autoRestoreLastSubtitle) {
         activeVideo = v;
-        restoreLastSubtitle("primary");
-        if (settings.lastSubtitle2) restoreLastSubtitle("secondary");
+        if (!parsedSubtitles.length && settings.lastSubtitle) restoreLastSubtitle("primary");
+        if (!parsedSubtitles2.length && settings.lastSubtitle2) restoreLastSubtitle("secondary");
     }
 }
-setTimeout(() => loadSettings(tryInitialAutoRestore), 600);
+setTimeout(tryInitialAutoRestore, 600);
 
 function initContainer(videoElement) {
-    if (customSubContainer) customSubContainer.remove();
-    customSubContainer = document.createElement("div");
+    if (!customSubContainer) {
+        customSubContainer = document.createElement("div");
+        enableDragHandlers(customSubContainer, "primary");
+    }
     ensureContainerParent(customSubContainer);
-    enableDragHandlers(customSubContainer, "primary");
     updateSubStyle();
 }
 
 function initContainer2(videoElement) {
-    if (customSubContainer2) customSubContainer2.remove();
-    customSubContainer2 = document.createElement("div");
+    if (!customSubContainer2) customSubContainer2 = document.createElement("div");
     ensureContainerParent(customSubContainer2);
     updateSubStyle2();
+}
+
+// The old 4/8 integer-offset shadows left visible stair-steps (mobile AND desktop).
+// Use a round ring of sub-pixel offsets with a tiny blur so the outline is
+// anti-aliased. The number of directions grows with the outline width so wide
+// outlines don't get scalloped edges; a second inner ring keeps thin glyph
+// strokes from detaching from their outline.
+function buildSmoothShadow(color, w, strong) {
+    const ring = (radius, steps, blur) => {
+        const out = [];
+        for (let i = 0; i < steps; i++) {
+            const a = (Math.PI * 2 * i) / steps;
+            const x = (Math.cos(a) * radius).toFixed(2);
+            const y = (Math.sin(a) * radius).toFixed(2);
+            out.push(`${x}px ${y}px ${blur}px ${color}`);
+        }
+        return out;
+    };
+    // Radius/blur calibrated (by rendering old vs new) so the outline weight matches the
+    // old 4/8-offset look: a plain ring at radius w looked ~10-25% thinner.
+    const r = strong ? w * 1.2 : w;
+    const blur = 0.8;
+    const outerSteps = Math.min(32, Math.max(strong ? 16 : 12, Math.ceil(Math.PI * 2 * w)));
+    const parts = ring(r, outerSteps, blur);
+    if (strong || w >= 3) parts.push(...ring(r * 0.5, Math.max(8, Math.ceil(outerSteps / 2)), blur));
+    if (strong) parts.push(`0px 0px ${w}px ${color}`);
+    return parts.join(", ");
 }
 
 function buildTextShadow(borderColor, borderWidth, shadowLevel) {
     if (shadowLevel === "none") return "none";
     const w = Math.max(1, borderWidth);
-    const offsets = shadowLevel === "strong"
-        ? [[-w,-w],[w,-w],[-w,w],[w,w],[0,-w],[0,w],[-w,0],[w,0],[0,0]]
-        : [[-w,-w],[w,-w],[-w,w],[w,w]];
-    return offsets.map(([x,y]) => `${x}px ${y}px ${shadowLevel === "strong" ? w : 1}px ${borderColor}`).join(", ");
+    return buildSmoothShadow(borderColor, w, shadowLevel === "strong");
 }
 
 // ---- Safe subtitle renderer (handles <i>, <b>, <u>, <s>, <font color>, \n) --------
 // Uses DOMParser so we never call innerHTML with untrusted content directly.
 const SAFE_INLINE_TAGS = new Set(["i", "b", "u", "s", "em", "strong", "br", "font"]);
-function setSubText(container, text) {
+const renderedText = new WeakMap();
+function setSubText(container, text, secondary = false) {
+    const key = JSON.stringify([text, backgroundAlpha(secondary), secondary ? settings.subBackgroundColor2 : settings.subBackgroundColor, secondary ? settings.subOpacity2 : settings.subOpacity]);
+    if (renderedText.get(container) === key && container.hasChildNodes()) return;
+    renderedText.set(container, key);
     container.textContent = ""; // clear safely
     if (!text) return;
 
@@ -717,6 +993,7 @@ function setSubText(container, text) {
         const safe = importSafe(child);
         if (safe) container.appendChild(safe);
     });
+    decorateSubtitle(container, secondary);
 }
 
 
@@ -729,12 +1006,63 @@ if (isMobile) {
     const fontLink = document.createElement("link");
     fontLink.rel = "stylesheet";
     fontLink.href = "https://fonts.googleapis.com/css2?family=Roboto:wght@700&family=Open+Sans:wght@700&family=Noto+Sans:wght@700&display=swap";
-    document.head.appendChild(fontLink);
+    // At document_start, the parser may not have created <head> yet.
+    const mountMobileFonts = () => {
+        if (document.head && !document.head.querySelector('link[data-ass-ext-mobile-fonts]')) {
+            fontLink.setAttribute('data-ass-ext-mobile-fonts', '');
+            document.head.appendChild(fontLink);
+        }
+    };
+    if (document.head) mountMobileFonts();
+    else if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", mountMobileFonts, { once: true });
+    }
+}
+
+// Returns the rectangle the video PICTURE actually occupies on screen.
+// <video>.getBoundingClientRect() is the element box, which is the whole player area:
+// with object-fit: contain (the default) a 16:9 video on a 20:9 phone screen or in a
+// 4:3 box is letterboxed/pillarboxed INSIDE that box. Subtitles must be laid out against
+// the picture (videoWidth x videoHeight aspect), not against the black bars.
+function getVideoContentRect(video) {
+    const r = video.getBoundingClientRect();
+    const vw = video.videoWidth, vh = video.videoHeight;
+    if (!vw || !vh || r.width <= 0 || r.height <= 0) return r;
+
+    const cs = getComputedStyle(video);
+    const fit = cs.objectFit || "fill";
+    if (fit === "fill" || fit === "cover") return r; // fill = stretched, cover = cropped to box
+
+    // Content box = element box minus border and padding
+    const pl = parseFloat(cs.paddingLeft) || 0, pr = parseFloat(cs.paddingRight) || 0;
+    const pt = parseFloat(cs.paddingTop) || 0,  pb = parseFloat(cs.paddingBottom) || 0;
+    const bl = parseFloat(cs.borderLeftWidth) || 0, br = parseFloat(cs.borderRightWidth) || 0;
+    const bt = parseFloat(cs.borderTopWidth) || 0,  bb = parseFloat(cs.borderBottomWidth) || 0;
+    const boxL = r.left + bl + pl, boxT = r.top + bt + pt;
+    const boxW = r.width - bl - br - pl - pr, boxH = r.height - bt - bb - pt - pb;
+    if (boxW <= 0 || boxH <= 0) return r;
+
+    let scale = Math.min(boxW / vw, boxH / vh);          // contain
+    if (fit === "none") scale = 1;
+    else if (fit === "scale-down") scale = Math.min(1, scale);
+    const w = vw * scale, h = vh * scale;
+
+    // object-position (computed value is "<x> <y>", percentages or lengths)
+    const pos = (cs.objectPosition || "50% 50%").split(/\s+/);
+    const off = (token, free) => {
+        if (!token) return free / 2;
+        if (token.endsWith("%")) return free * (parseFloat(token) / 100);
+        const px = parseFloat(token);
+        return isNaN(px) ? free / 2 : px;
+    };
+    const left = boxL + off(pos[0], boxW - w);
+    const top  = boxT + off(pos[1], boxH - h);
+    return { left, top, width: w, height: h, right: left + w, bottom: top + h, x: left, y: top };
 }
 
 function computeBoxRect() {
     if (!activeVideo) return null;
-    const rect = activeVideo.getBoundingClientRect();
+    const rect = getVideoContentRect(activeVideo);
     if (rect.width === 0 || rect.height === 0) return null;
     const isVertical = settings.aspectMode === "vertical" ||
         (settings.aspectMode === "auto" && rect.height > rect.width * 1.1);
@@ -748,10 +1076,8 @@ function updateSubStyle() {
     if (!info) { customSubContainer.style.display = "none"; return; }
     const { rect, maxWidthRatio } = info;
 
-    // Mobile gets exactly the 2.1.1 styling (vw based), desktop gets the rect-based styling
-    const fontSize = isMobile
-        ? `calc(clamp(14px, 3.2vw, 58px) * ${settings.subSize / 100})`
-        : `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize / 100})`;
+    // Font size is based on the video picture width (not the viewport), so it is identical on any screen
+    const fontSize = `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize / 100})`;
     
     const centerX = rect.left + rect.width / 2 + settings.posOffsetX;
 
@@ -769,7 +1095,7 @@ function updateSubStyle() {
         transform: translateX(-50%); width: ${rect.width * maxWidthRatio}px; text-align: center;
         pointer-events: ${settings.dragMode ? "auto" : "none"}; z-index: 2147483646;
         font-family: ${settings.subFont}; font-size: ${fontSize}; font-weight: bold;
-        color: ${settings.subColor}; opacity: ${settings.subOpacity / 100};
+        color: ${settings.subColor}; opacity: ${backgroundAlpha(false) ? 1 : settings.subOpacity / 100};
         text-shadow: ${buildTextShadow(settings.borderColor, settings.borderWidth, settings.shadowLevel)};
         display: ${parsedSubtitles.length ? "block" : "none"}; white-space: pre-wrap; line-height: 1.25;
         ${settings.dragMode ? "outline: 1px dashed #ffb300; cursor: grab; border-radius:4px;" : ""}
@@ -785,10 +1111,8 @@ function updateSubStyle2() {
     // Font: use secondary-specific font if set, otherwise fall back to primary font
     const font2 = (settings.subFont2 && settings.subFont2 !== "") ? settings.subFont2 : settings.subFont;
     
-    // Mobile gets exactly the 2.1.1 styling (vw based)
-    const fontSize2 = isMobile
-        ? `calc(clamp(14px, 3.2vw, 58px) * ${settings.subSize2 / 100})`
-        : `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize2 / 100})`;
+    // Font size based on the video picture width (not the viewport)
+    const fontSize2 = `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize2 / 100})`;
         
     const centerX = rect.left + rect.width / 2;
 
@@ -831,7 +1155,7 @@ function updateSubStyle2() {
         transform: translateX(-50%); width: ${rect.width * maxWidthRatio}px; text-align: center;
         pointer-events: none; z-index: 2147483645;
         font-family: ${font2}; font-size: ${fontSize2}; font-weight: bold;
-        color: ${settings.subColor2}; opacity: ${(settings.subOpacity2 !== undefined ? settings.subOpacity2 : 100) / 100};
+        color: ${settings.subColor2}; opacity: ${backgroundAlpha(true) ? 1 : (settings.subOpacity2 !== undefined ? settings.subOpacity2 : 100) / 100};
         text-shadow: ${buildTextShadow(settings.borderColor2 || "#000000", settings.borderWidth2 !== undefined ? settings.borderWidth2 : 2, settings.shadowLevel2 || "normal")};
         display: ${(settings.dualEnabled && parsedSubtitles2.length) ? "block" : "none"};
         white-space: pre-wrap; line-height: 1.25;
@@ -860,14 +1184,23 @@ function enableDragHandlers(container, target) {
     });
 }
 
+function hideSubtitleContainers() {
+    for (const container of [customSubContainer, customSubContainer2]) if (container) container.style.display = "none";
+}
+
 function ensureSyncLoop(videoElement) {
     activeVideo = videoElement;
     if (syncAnimationId) cancelAnimationFrame(syncAnimationId);
 
-    function checkTime() {
-        if (!activeVideo || !document.body.contains(activeVideo)) {
-            const v = getActiveVideo();
-            if (v) { activeVideo = v; activeVideoSrc = v.currentSrc; }
+    let lastFrameAt = -Infinity;
+    function checkTime(frameAt = performance.now()) {
+        if (frameAt - lastFrameAt < 32) { syncAnimationId = requestAnimationFrame(checkTime); return; }
+        lastFrameAt = frameAt;
+        if (!activeVideo || !activeVideo.isConnected) {
+            activeVideo = null;
+            hideSubtitleContainers();
+            syncAnimationId = null;
+            return; // the video watcher handles replacement and restores both tracks
         }
         if (activeVideo) {
             ensureContainerParent(customSubContainer);
@@ -880,6 +1213,7 @@ function ensureSyncLoop(videoElement) {
                 if (customSubContainer2) customSubContainer2.style.display = "none";
             } else {
                 const t = activeVideo.currentTime - settings.delaySeconds;
+                queueTranslation(t);
                 if (customSubContainer && parsedSubtitles.length) {
                     // Collect ALL active subtitles at current time (not just the first)
                     const activeEntries = [];
@@ -896,14 +1230,12 @@ function ensureSyncLoop(videoElement) {
                         const hasPositioned = activeEntries.some(e => e.pos);
                         const hasNonDefaultAlign = activeEntries.some(e => e.alignment && e.alignment !== 2);
                         const needsOverlay = hasPositioned || hasNonDefaultAlign;
-                        customSubContainer.textContent = ""; // clear previous content
-
                         if (needsOverlay) {
+                            customSubContainer.textContent = "";
+                            renderedText.delete(customSubContainer);
                             // Switch container to video-overlay mode for absolute positioning
-                            const rect = activeVideo.getBoundingClientRect();
-                            const fontSize = isMobile
-                                ? `calc(clamp(14px, 3.2vw, 58px) * ${settings.subSize / 100})`
-                                : `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize / 100})`;
+                            const rect = getVideoContentRect(activeVideo);
+                            const fontSize = `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize / 100})`;
                             customSubContainer.style.cssText = `
                                 position: fixed;
                                 left: ${rect.left}px; top: ${rect.top}px;
@@ -911,33 +1243,20 @@ function ensureSyncLoop(videoElement) {
                                 pointer-events: ${settings.dragMode ? "auto" : "none"};
                                 z-index: 2147483646;
                                 font-family: ${settings.subFont}; font-size: ${fontSize}; font-weight: bold;
-                                color: ${settings.subColor}; opacity: ${settings.subOpacity / 100};
+                                color: ${settings.subColor}; opacity: ${backgroundAlpha(false) ? 1 : settings.subOpacity / 100};
                                 text-shadow: ${buildTextShadow(settings.borderColor, settings.borderWidth, settings.shadowLevel)};
                                 display: block; white-space: pre-wrap; line-height: 1.25;
                                 overflow: visible;
                             `;
                             activeEntries.forEach(entry => {
                                 const div = document.createElement("div");
-                                setSubText(div, entry.text);
-                                if (entry.pos) {
-                                    // Scale from ASS PlayRes coordinates to video pixel coordinates
-                                    const scaledX = (entry.pos.x / playResX) * rect.width;
-                                    const scaledY = (entry.pos.y / playResY) * rect.height;
-                                    div.style.cssText = `
-                                        position: absolute;
-                                        left: ${scaledX}px; top: ${scaledY}px;
-                                        transform: translate(-50%, -100%);
-                                        white-space: pre-wrap;
-                                    `;
-                                } else {
-                                    // Use alignment-based positioning
-                                    div.style.cssText = getAlignmentCSS(entry.alignment);
-                                }
+                                setSubText(div, cueText(entry, false), false);
+                                styleOverlayEntry(div, entry, rect, playResX, playResY, settings.subSize);
                                 customSubContainer.appendChild(div);
                             });
                         } else {
                             // All lines are default alignment (2) with no \pos: merge texts (backward-compatible)
-                            const merged = activeEntries.map(e => e.text).join("\n");
+                            const merged = activeEntries.map(e => cueText(e, false)).join("\n");
                             setSubText(customSubContainer, merged);
                         }
                         customSubContainer.style.display = "block";
@@ -962,15 +1281,13 @@ function ensureSyncLoop(videoElement) {
                         const hasPositioned2 = activeEntries2.some(e => e.pos);
                         const hasNonDefaultAlign2 = activeEntries2.some(e => e.alignment && e.alignment !== 2);
                         const needsOverlay2 = hasPositioned2 || hasNonDefaultAlign2;
-                        customSubContainer2.textContent = "";
-
                         if (needsOverlay2) {
+                            customSubContainer2.textContent = "";
+                            renderedText.delete(customSubContainer2);
                             // Switch container to video-overlay mode for absolute positioning
-                            const rect = activeVideo.getBoundingClientRect();
+                            const rect = getVideoContentRect(activeVideo);
                             const font2 = (settings.subFont2 && settings.subFont2 !== "") ? settings.subFont2 : settings.subFont;
-                            const fontSize2 = isMobile
-                                ? `calc(clamp(14px, 3.2vw, 58px) * ${settings.subSize2 / 100})`
-                                : `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize2 / 100})`;
+                            const fontSize2 = `calc(clamp(14px, ${rect.width * 0.032}px, 58px) * ${settings.subSize2 / 100})`;
                             customSubContainer2.style.cssText = `
                                 position: fixed;
                                 left: ${rect.left}px; top: ${rect.top}px;
@@ -978,38 +1295,28 @@ function ensureSyncLoop(videoElement) {
                                 pointer-events: none; z-index: 2147483645;
                                 font-family: ${font2}; font-size: ${fontSize2}; font-weight: bold;
                                 color: ${settings.subColor2};
-                                opacity: ${(settings.subOpacity2 !== undefined ? settings.subOpacity2 : 100) / 100};
+                                opacity: ${backgroundAlpha(true) ? 1 : (settings.subOpacity2 !== undefined ? settings.subOpacity2 : 100) / 100};
                                 text-shadow: ${buildTextShadow(settings.borderColor2 || "#000000", settings.borderWidth2 !== undefined ? settings.borderWidth2 : 2, settings.shadowLevel2 || "normal")};
                                 display: block; white-space: pre-wrap; line-height: 1.25;
                                 overflow: visible;
                             `;
                             activeEntries2.forEach(entry => {
                                 const div = document.createElement("div");
-                                setSubText(div, entry.text);
-                                if (entry.pos) {
-                                    const scaledX = (entry.pos.x / playResX2) * rect.width;
-                                    const scaledY = (entry.pos.y / playResY2) * rect.height;
-                                    div.style.cssText = `
-                                        position: absolute;
-                                        left: ${scaledX}px; top: ${scaledY}px;
-                                        transform: translate(-50%, -100%);
-                                        white-space: pre-wrap;
-                                    `;
-                                } else {
-                                    // Use alignment-based positioning
-                                    div.style.cssText = getAlignmentCSS(entry.alignment);
-                                }
+                                setSubText(div, cueText(entry, true), true);
+                                styleOverlayEntry(div, entry, rect, playResX2, playResY2, settings.subSize2 !== undefined ? settings.subSize2 : 100);
                                 customSubContainer2.appendChild(div);
                             });
                         } else {
                             // All lines are default alignment (2) with no \pos: merge texts (backward-compatible)
-                            const merged2 = activeEntries2.map(e => e.text).join("\n");
-                            setSubText(customSubContainer2, merged2);
+                            const merged2 = activeEntries2.map(e => cueText(e, true)).join("\n");
+                            setSubText(customSubContainer2, merged2, true);
                         }
                         customSubContainer2.style.display = "block";
                     }
                 }
             }
+        } else {
+            hideSubtitleContainers();
         }
         syncAnimationId = requestAnimationFrame(checkTime);
     }
@@ -1017,25 +1324,29 @@ function ensureSyncLoop(videoElement) {
 }
 
 let audioCtxRef = null;
+let autoSyncRunning = false;
 
 function startAutoSyncEstimate() {
+    if (autoSyncRunning) return;
     const video = getActiveVideo();
     if (!video) { showAutoSyncPanel(tr("autosync_no_video"), null); return; }
     if (parsedSubtitles.length === 0) { showAutoSyncPanel(tr("autosync_need_subtitle"), null); return; }
 
-    let source;
+    let source, analyser;
+    autoSyncRunning = true;
     try {
         audioCtxRef = audioCtxRef || new (window.AudioContext || window.webkitAudioContext)();
         if (!video.__assExtAudioSource) {
             source = audioCtxRef.createMediaElementSource(video);
             video.__assExtAudioSource = source;
+            source.connect(audioCtxRef.destination);
         } else {
             source = video.__assExtAudioSource;
         }
-        const analyser = audioCtxRef.createAnalyser();
+        analyser = audioCtxRef.createAnalyser();
         analyser.fftSize = 1024;
         source.connect(analyser);
-        analyser.connect(audioCtxRef.destination);
+        audioCtxRef.resume().catch(() => {});
 
         showAutoSyncPanel(tr("autosync_analyzing"), null, true);
 
@@ -1047,6 +1358,7 @@ function startAutoSyncEstimate() {
         let quietSince = performance.now();
         const ANALYSIS_MS = 30000;
         const startedAt = performance.now();
+        const startTime = video.currentTime;
 
         const tick = () => {
             analyser.getByteTimeDomainData(data);
@@ -1064,11 +1376,15 @@ function startAutoSyncEstimate() {
             if (performance.now() - startedAt < ANALYSIS_MS && !video.paused) {
                 requestAnimationFrame(tick);
             } else {
-                finishAnalysis(onsets, startTime, startTime + ANALYSIS_MS / 1000);
+                autoSyncRunning = false;
+                try { source.disconnect(analyser); } catch (_) {}
+                finishAnalysis(onsets, startTime, video.currentTime);
             }
         };
         requestAnimationFrame(tick);
     } catch (err) {
+        autoSyncRunning = false;
+        if (source && analyser) try { source.disconnect(analyser); } catch (_) {}
         showAutoSyncPanel(tr("autosync_drm_error", { error: err.message }), null);
     }
 }
@@ -1113,7 +1429,9 @@ function showAutoSyncPanel(message, suggestedOffset, loadingOnly) {
             font-family: 'Segoe UI', sans-serif; font-size: 12px; width: 260px;
             border: 1px solid #3a3a3a; box-shadow: 0 4px 20px rgba(0,0,0,0.7);
         `;
-        document.body.appendChild(panel);
+        const parent = document.body || document.documentElement;
+        if (!parent) return;
+        parent.appendChild(panel);
     }
     panel.innerHTML = "";
     const msg = document.createElement("div");

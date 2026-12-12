@@ -6,6 +6,24 @@
 
 const I18N = {
     en: {
+        subtitle_invalid: "Invalid or empty subtitle file.",
+        background_opacity: "Background opacity",
+        background_color: "Background color",
+        tab_translation: "Translate",
+        translation_enabled: "Translate subtitles",
+        translation_notice: "Off by default. When enabled, subtitle text is sent to the selected translation service. Original text is shown until translation is available.",
+        translation_provider: "Provider",
+        translation_source: "Source language",
+        translation_target: "Target language",
+        translation_track: "Subtitle track",
+        translation_primary: "Primary",
+        translation_secondary: "Secondary",
+        translation_both: "Both",
+        translation_key: "API key",
+        translation_model: "Model",
+        translation_base: "Custom API base URL",
+        translation_failed: "Translation unavailable; showing original subtitles.",
+
         // Header / top controls
         ext_title: "Subtitle Player",
         enable_extension: "Enable extension",
@@ -138,6 +156,24 @@ const I18N = {
         key_toggle_top: "Toggle position to top"
     },
     tr: {
+        subtitle_invalid: "Geçersiz veya boş altyazı dosyası.",
+        background_opacity: "Arka plan opaklığı",
+        background_color: "Arka plan rengi",
+        tab_translation: "Çeviri",
+        translation_enabled: "Altyazıları çevir",
+        translation_notice: "Varsayılan olarak kapalıdır. Etkinleştirildiğinde altyazı metni seçilen çeviri servisine gönderilir. Çeviri hazır olana kadar özgün altyazı gösterilir.",
+        translation_provider: "Sağlayıcı",
+        translation_source: "Kaynak dil",
+        translation_target: "Hedef dil",
+        translation_track: "Altyazı parçası",
+        translation_primary: "Birincil",
+        translation_secondary: "İkincil",
+        translation_both: "Her ikisi",
+        translation_key: "API anahtarı",
+        translation_model: "Model",
+        translation_base: "Özel API temel adresi",
+        translation_failed: "Çeviri kullanılamıyor; özgün altyazı gösteriliyor.",
+
         ext_title: "Subtitle Player",
         enable_extension: "Eklentiyi etkinleştir",
         upload_primary: "Altyazı seç (.ass, .srt)",

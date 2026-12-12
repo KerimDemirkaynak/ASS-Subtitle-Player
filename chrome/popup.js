@@ -38,6 +38,80 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
+    // ---- Real-error reporting for actions that close the popup ----------
+    // The popup only closes once the page confirmed the action. If nothing
+    // confirms it, we retry a few times (covers slow page / slow content
+    // script) and only then show an error code.
+    const ERR_TEXT = {
+        E101: { en: "No active tab found.", tr: "Aktif sekme bulunamadı." },
+        E102: { en: "Can't reach this page. Reload it, or open a normal web page (not about:/add-ons).", tr: "Bu sayfaya ulaşılamıyor. Sayfayı yenileyin veya normal bir web sayfası açın (about:/eklenti sayfaları olmaz)." },
+        E103: { en: "No video found on this page. Start the video, then try again.", tr: "Bu sayfada video bulunamadı. Videoyu başlatıp tekrar deneyin." },
+        E104: { en: "The page reported an internal error.", tr: "Sayfa bir iç hata bildirdi." },
+        E105: { en: "Unexpected error.", tr: "Beklenmeyen hata." }
+    };
+    function showErrorCode(code, detail) {
+        const el = $("error-banner");
+        const t = ERR_TEXT[code] || ERR_TEXT.E105;
+        el.textContent = "";
+        const b = document.createElement("b");
+        b.textContent = (currentLang === "tr" ? "Hata " : "Error ") + code;
+        el.appendChild(b);
+        el.appendChild(document.createTextNode(" · " + t[currentLang === "tr" ? "tr" : "en"]));
+        if (detail) {
+            const d = document.createElement("div");
+            d.style.cssText = "font-family:monospace; font-size:10px; opacity:.8; margin-top:3px; word-break:break-word;";
+            d.textContent = detail;
+            el.appendChild(d);
+        }
+        el.style.display = "block";
+    }
+    function clearErrorCode() { $("error-banner").style.display = "none"; }
+
+    // Android browsers (notably Kiwi) may show the popup as a browser page.
+    // Closing that page can reveal chrome://extensions instead of the video.
+    // Activate the exact tab that acknowledged the action; do not close a mobile
+    // extension page with window.close(). Desktop popups retain their old behavior.
+    function returnToVideoTab(tabId) {
+        const mobile = /Android|Mobi|Kiwi/i.test(navigator.userAgent) ||
+            location.protocol === "kiwi-extension:";
+        if (!mobile) { window.close(); return; }
+        try {
+            chrome.tabs.update(tabId, { active: true }, (tab) => {
+                const err = chrome.runtime.lastError;
+                if (err || !tab) showErrorCode("E105", err ? err.message : "Could not activate video tab");
+            });
+        } catch (err) { showErrorCode("E105", String(err.message || err)); }
+    }
+
+    function sendAndConfirm(msg) {
+        clearErrorCode();
+        const ATTEMPTS = 4, WAIT_MS = 400;
+        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+            const tab = tabs && tabs[0];
+            if (!tab || tab.id === undefined) { showErrorCode("E101"); return; }
+            let attempt = 0;
+            const tryOnce = () => {
+                attempt++;
+                let p;
+                try { p = chrome.tabs.sendMessage(tab.id, msg); } catch (e) { p = Promise.reject(e); }
+                Promise.resolve(p).then((res) => {
+                    if (res && res.ok === true) { returnToVideoTab(tab.id); return; }
+                    if (res && res.ok === false) { showErrorCode(res.code || "E104", res.detail); return; }
+                    // Page is reachable but no frame with a video answered (yet)
+                    if (attempt < ATTEMPTS) setTimeout(tryOnce, WAIT_MS);
+                    else showErrorCode("E103");
+                }).catch((err) => {
+                    const m = String((err && err.message) || err);
+                    const unreachable = /Receiving end does not exist|Could not establish connection/i.test(m);
+                    if (attempt < ATTEMPTS) setTimeout(tryOnce, WAIT_MS);
+                    else if (unreachable) showErrorCode("E102");
+                    else showErrorCode("E105", m.slice(0, 120));
+                });
+            };
+            tryOnce();
+        });
+    }
+
     function getActiveTab(cb) {
         chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => cb(tabs[0]));
     }
@@ -47,11 +121,70 @@ document.addEventListener("DOMContentLoaded", () => {
         broadcastMessage({ type: "STYLE_UPDATE", patch });
     }
 
+    for (const suffix of ["", "2"]) {
+        const opacityKey = "subBackgroundOpacity" + suffix, colorKey = "subBackgroundColor" + suffix;
+        const slider = $("background-opacity" + suffix), color = $("background-color" + suffix);
+        const value = $("background-value" + suffix);
+        chrome.storage.local.get([opacityKey, colorKey], d => {
+            slider.value = d[opacityKey] ?? 0; value.textContent = slider.value + "%";
+            color.value = d[colorKey] || "#000000";
+        });
+        slider.addEventListener("input", () => {value.textContent=slider.value+"%"; saveAndBroadcastStyle({[opacityKey]: Number(slider.value)});});
+        color.addEventListener("input", () => saveAndBroadcastStyle({[colorKey]:color.value}));
+    }
+
+    // Optional translation; no provider request is made by opening the settings.
+    const translationFields = ["tl-provider", "tl-source", "tl-target", "tl-key", "tl-model", "tl-base", "tl-track", "tl-enabled"];
+    translationFields.forEach(id => $(id).disabled = true);
+    let translationConfig;
+    function tlFill(id, entries, selected) {
+        $(id).replaceChildren(...entries.map(([value, label]) => new Option(label,value)));
+        $(id).value = selected;
+    }
+    function tlRender() {
+        const s = translationConfig;
+        const p = s.provider;
+        const engine = s[p] || {};
+        $("tl-key").value = engine.apiKey || "";
+        $("tl-model").value = engine.model || "";
+        $("tl-base").value = engine.baseUrl || "";
+        $("tl-key").disabled = p === "google";
+        $("tl-model").disabled = !LLM_PRESETS[p];
+        $("tl-base").disabled = p !== "custom";
+    }
+    let translationPermissionPending = false;
+    async function tlSave() {
+        try { await chrome.storage.local.set({tl: translationConfig,
+            translationEnabled: !translationPermissionPending && $("tl-enabled").checked, translationTrack: $("tl-track").value}); }
+        catch (_) { $("tl-status").textContent = i18nText("translation_failed",currentLang); }
+    }
+    Promise.all([tlGetSettings(), chrome.storage.local.get(["translationEnabled","translationTrack"])])
+        .then(([s,d]) => {
+            translationConfig = s;
+            tlFill("tl-provider", TL_PROVIDERS.map(p=>[p.id,p.name]), s.provider);
+            const langs = TL_LANGS.map(code=>[code, TL_LANG_NAMES[code]]);
+            tlFill("tl-source", [["auto","Auto"], ...langs], s.sourceLang);
+            tlFill("tl-target", langs, s.targetLang);
+            $("tl-enabled").checked = d.translationEnabled === true;
+            $("tl-track").value = d.translationTrack || "primary";
+            translationFields.forEach(id => $(id).disabled = false);
+            tlRender();
+            $("tl-provider").addEventListener("change", e => {s.provider=e.target.value; tlRender(); tlSave();});
+            $("tl-source").addEventListener("change", e => {s.sourceLang=e.target.value; tlSave();});
+            $("tl-target").addEventListener("change", e => {s.targetLang=e.target.value; tlSave();});
+            $("tl-key").addEventListener("change", e => {if(s[s.provider]) {s[s.provider].apiKey=e.target.value.trim(); tlSave();}});
+            $("tl-model").addEventListener("change", e => {if(s[s.provider]) {s[s.provider].model=e.target.value.trim(); tlSave();}});
+            $("tl-base").addEventListener("change", e => {if(s.provider==="custom") {s.custom.baseUrl=e.target.value.trim(); tlSave();}});
+            $("tl-track").addEventListener("change", tlSave);
+            $("tl-enabled").addEventListener("change", tlSave);
+        }).catch(() => { $("tl-status").textContent=i18nText("translation_failed",currentLang); });
+
     const STORAGE_KEYS = [
+        "subBackgroundOpacity","subBackgroundColor","subBackgroundOpacity2","subBackgroundColor2",
         "uiLang","isEnabled","aspectMode","subSize","subOpacity","subColor","borderColor",
         "borderWidth","shadowLevel","subFont","edgeBottom","delaySeconds","dualEnabled",
         "subColor2","subSize2","subOpacity2","subFont2","borderColor2","borderWidth2",
-        "shadowLevel2","dualGap","autoRestoreLastSubtitle","syncProfiles","siteProfiles","positionTop"
+        "shadowLevel2","dualGap","autoRestoreLastSubtitle","syncProfiles","siteProfiles","positionTop","dragMode","subBackgroundOpacity","subBackgroundColor","subBackgroundOpacity2","subBackgroundColor2"
     ];
 
     chrome.storage.local.get(STORAGE_KEYS, (data) => {
@@ -79,6 +212,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (data.subFont2 !== undefined) $("font2-select").value = data.subFont2;
         if (data.dualGap !== undefined) { $("dual-gap-slider").value = data.dualGap; $("dual-gap-value").innerText = data.dualGap + "px"; }
         if (data.autoRestoreLastSubtitle !== undefined) $("auto-restore-toggle").checked = data.autoRestoreLastSubtitle;
+        if (data.dragMode !== undefined) $("drag-mode-toggle").checked = data.dragMode;
         if (data.positionTop !== undefined) $("position-top-toggle").checked = data.positionTop;
     });
 
@@ -100,20 +234,16 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     $("upload-btn").addEventListener("click", () => {
-        broadcastMessage({ type: "SHOW_PICKER_UI", target: "primary" });
-        window.close();
+        sendAndConfirm({ type: "SHOW_PICKER_UI", target: "primary" });
     });
     $("upload-btn-2").addEventListener("click", () => {
-        broadcastMessage({ type: "SHOW_PICKER_UI", target: "secondary" });
-        window.close();
+        sendAndConfirm({ type: "SHOW_PICKER_UI", target: "secondary" });
     });
     $("last-sub-btn").addEventListener("click", () => {
-        broadcastMessage({ type: "LOAD_LAST_SUBTITLE", target: "primary" });
-        window.close();
+        sendAndConfirm({ type: "LOAD_LAST_SUBTITLE", target: "primary" });
     });
     $("last-sub-btn-2").addEventListener("click", () => {
-        broadcastMessage({ type: "LOAD_LAST_SUBTITLE", target: "secondary" });
-        window.close();
+        sendAndConfirm({ type: "LOAD_LAST_SUBTITLE", target: "secondary" });
     });
 
     $("size-slider").addEventListener("input", (e) => {
@@ -145,7 +275,6 @@ document.addEventListener("DOMContentLoaded", () => {
         broadcastMessage({ type: "TOGGLE_DRAG_MODE", dragMode: e.target.checked });
     });
     $("position-top-toggle").addEventListener("change", (e) => {
-        chrome.storage.local.set({ positionTop: e.target.checked });
         saveAndBroadcastStyle({ positionTop: e.target.checked });
     });
 
@@ -161,7 +290,7 @@ document.addEventListener("DOMContentLoaded", () => {
             const v = Math.round(((data.delaySeconds || 0) + delta) * 100) / 100;
             updateDelayUI(v);
             chrome.storage.local.set({ delaySeconds: v });
-            broadcastMessage({ type: "ADJUST_DELAY", delta });
+            broadcastMessage({ type: "SET_DELAY", value: v });
         });
     }
     $("delay-minus-1").addEventListener("click", () => nudgeDelay(-1));
@@ -174,9 +303,11 @@ document.addEventListener("DOMContentLoaded", () => {
         broadcastMessage({ type: "RESET_DELAY" });
     });
     $("delay-bake").addEventListener("click", () => {
-        broadcastMessage({ type: "BAKE_DELAY" });
-        updateDelayUI(0);
-        chrome.storage.local.set({ delaySeconds: 0 });
+        chrome.storage.local.get(["delaySeconds"], d => {
+            broadcastMessage({type:"BAKE_DELAY", value:Number(d.delaySeconds) || 0});
+            updateDelayUI(0);
+            chrome.storage.local.set({delaySeconds:0});
+        });
     });
 
     $("frame-shift-apply").addEventListener("click", () => {
@@ -215,8 +346,7 @@ document.addEventListener("DOMContentLoaded", () => {
     $("load-bluray").addEventListener("click", () => loadSyncProfile("bluray"));
 
     $("autosync-btn").addEventListener("click", () => {
-        broadcastMessage({ type: "START_AUTO_SYNC" });
-        window.close();
+        sendAndConfirm({ type: "START_AUTO_SYNC" });
     });
 
     chrome.runtime.onMessage.addListener((request) => {
@@ -305,8 +435,13 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
                 const ext = (res.fileName.split(".").pop() || "srt").toLowerCase();
                 const target = $("search-target").value;
-                broadcastMessage({ type: "LOAD_SUBTITLE_TEXT", text: res.text, ext, name: res.fileName, target });
-                dlBtn.innerText = i18nText("download_loaded", currentLang);
+                getActiveTab(async tab => {
+                    try {
+                        const ack = await chrome.tabs.sendMessage(tab.id, {type:"LOAD_SUBTITLE_TEXT",text:res.text,ext,name:res.fileName,target});
+                        if (!ack || !ack.ok) throw new Error(ack?.detail || "No video accepted subtitle");
+                        dlBtn.innerText = i18nText("download_loaded",currentLang);
+                    } catch(e) { dlBtn.innerText = i18nText("download_error",currentLang,{error:e.message}); dlBtn.disabled=false; }
+                });
             });
         });
         card.appendChild(dlBtn);
@@ -320,9 +455,12 @@ document.addEventListener("DOMContentLoaded", () => {
             chrome.storage.local.get(STORAGE_KEYS, (data) => {
                 const patch = {
                     subSize: data.subSize, subOpacity: data.subOpacity, subColor: data.subColor,
+                    subBackgroundOpacity: data.subBackgroundOpacity ?? 0, subBackgroundColor: data.subBackgroundColor || "#000000",
+                    subBackgroundOpacity2: data.subBackgroundOpacity2 ?? 0, subBackgroundColor2: data.subBackgroundColor2 || "#000000",
                     borderColor: data.borderColor, borderWidth: data.borderWidth, shadowLevel: data.shadowLevel,
                     subFont: data.subFont, edgeBottom: data.edgeBottom, aspectMode: data.aspectMode
                 };
+                for (const k of Object.keys(patch)) if (patch[k] === undefined) delete patch[k];
                 const siteProfiles = data.siteProfiles || {};
                 siteProfiles[host] = patch;
                 chrome.storage.local.set({ siteProfiles });
@@ -346,8 +484,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
     $("reset-all-settings").addEventListener("click", () => {
         if (confirm(i18nText("reset_all_confirm", currentLang))) {
+            // No runtime.reload(): it orphans the content scripts in open tabs and leaves the
+            // last subtitle frozen on screen. The content scripts reset themselves via storage.onChanged.
             chrome.storage.local.clear(() => {
-                chrome.runtime.reload();
                 window.close();
             });
         }

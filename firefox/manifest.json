@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ASS Subtitle Player",
-  "version": "2.3.0",
+  "version": "2.3.6",
   "description": "Play local/searched .ass, .ssa and .srt subtitles on YouTube, Netflix, Crunchyroll and any web video. Real-time sync, FPS conversion, dual subtitles, drag positioning, OpenSubtitles search and more.",
   "permissions": [
     "activeTab",
@@ -19,6 +19,9 @@
       "data_collection_permissions": {
         "required": [
           "none"
+        ],
+        "optional": [
+          "websiteContent"
         ]
       }
     }
@@ -40,6 +43,8 @@
   },
   "background": {
     "scripts": [
+      "scripts.js",
+      "providers.js",
       "background.js"
     ]
   },

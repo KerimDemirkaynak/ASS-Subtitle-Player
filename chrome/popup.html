@@ -81,7 +81,9 @@
     .file-label { background-color: #c45120; }
 
     .tabs { display:flex; gap:1px; border-bottom: 1px solid var(--line); flex-shrink: 0; overflow-x: auto; }
-    .tabs::-webkit-scrollbar { display: none; }
+    .tabs::-webkit-scrollbar { height: 4px; }
+    .tabs::-webkit-scrollbar-thumb { background: var(--line); }
+    .tabs .tab-btn { flex: 1 0 0px; min-width: max-content; padding-inline: 4px; }
     .tab-btn {
         flex:1; background: transparent; color: var(--muted); padding:7px 1px;
         font-size: 10px; border-radius: 0; font-weight: 600; border-bottom: 2px solid transparent;
@@ -163,12 +165,15 @@
     <button id="upload-btn" class="btn-block file-label">📁 <span data-i18n="upload_primary">Select subtitle (.ass, .srt)</span></button>
     <button id="last-sub-btn" class="btn-block btn-grey">🕓 <span data-i18n="load_last_primary">Load last subtitle</span></button>
 
+    <div id="error-banner" style="display:none; background:#3a1414; border:1px solid #7a2323; color:#ffb4b4; border-radius:7px; padding:7px 9px; font-size:11px; line-height:1.4; flex-shrink:0;"></div>
+
     <div class="tabs">
         <button class="tab-btn active" data-tab="stil" data-i18n="tab_style">Style</button>
         <button class="tab-btn" data-tab="senkron" data-i18n="tab_sync">Sync</button>
         <button class="tab-btn" data-tab="cift" data-i18n="tab_dual">Dual</button>
         <button class="tab-btn" data-tab="ara" data-i18n="tab_search">Search</button>
         <button class="tab-btn" data-tab="site" data-i18n="tab_site">Site</button>
+        <button class="tab-btn" data-tab="translation" data-i18n="tab_translation">Translate</button>
         <button class="tab-btn" data-tab="kisayol" data-i18n="tab_keys">Keys</button>
     </div>
 
@@ -179,6 +184,9 @@
 
             <label><span data-i18n="opacity_label">Opacity</span><span id="opacity-value">100%</span></label>
             <input type="range" id="opacity-slider" min="10" max="100" value="100">
+            <label for="background-opacity"><span data-i18n="background_opacity">Background opacity</span><span id="background-value">0%</span></label>
+            <input type="range" id="background-opacity" min="0" max="100" value="0">
+            <label for="background-color"><span data-i18n="background_color">Background color</span><input type="color" id="background-color" value="#000000"></label>
 
             <label><span data-i18n="edge_label">Distance from bottom</span><span id="edge-value">12%</span></label>
             <input type="range" id="edge-slider" min="0" max="40" value="12">
@@ -334,6 +342,9 @@
 
             <label><span data-i18n="opacity2_label">Secondary opacity</span><span id="opacity2-value">100%</span></label>
             <input type="range" id="opacity2-slider" min="10" max="100" value="100">
+            <label for="background-opacity2"><span data-i18n="background_opacity">Background opacity</span><span id="background-value2">0%</span></label>
+            <input type="range" id="background-opacity2" min="0" max="100" value="0">
+            <label for="background-color2"><span data-i18n="background_color">Background color</span><input type="color" id="background-color2" value="#000000"></label>
 
             <div class="row">
                 <span class="label-only" data-i18n="color2_label">Secondary text color</span>
@@ -418,6 +429,20 @@
         </div>
     </div>
 
+    <div class="tab-panel" id="tab-translation">
+        <div class="card">
+            <label class="row"><span data-i18n="translation_enabled">Translate subtitles</span><input type="checkbox" id="tl-enabled" disabled></label>
+            <p data-i18n="translation_notice">Off by default. When enabled, subtitle text is sent to the selected translation service. Original text is shown until translation is available.</p>
+            <label for="tl-provider" data-i18n="translation_provider">Provider</label><select id="tl-provider" disabled></select>
+            <label for="tl-source" data-i18n="translation_source">Source language</label><select id="tl-source" disabled></select>
+            <label for="tl-target" data-i18n="translation_target">Target language</label><select id="tl-target" disabled></select>
+            <label for="tl-track" data-i18n="translation_track">Subtitle track</label><select id="tl-track" disabled><option value="primary" data-i18n="translation_primary">Primary</option><option value="secondary" data-i18n="translation_secondary">Secondary</option><option value="both" data-i18n="translation_both">Both</option></select>
+            <label for="tl-key" data-i18n="translation_key">API key</label><input id="tl-key" type="password" autocomplete="off" disabled style="width:100%;background:var(--panel-2);color:var(--text);border:1px solid var(--line);padding:6px">
+            <label for="tl-model" data-i18n="translation_model">Model</label><input id="tl-model" type="text" disabled>
+            <label for="tl-base" data-i18n="translation_base">Custom API base URL</label><input id="tl-base" type="text" disabled>
+            <span id="tl-status" role="status"></span>
+        </div>
+    </div>
     <div class="tab-panel" id="tab-kisayol">
         <div class="card">
             <div class="shortcut-row"><span data-i18n="key_delay_small">Delay +0.1s / −0.1s</span><span class="kbd">Alt+→ / Alt+←</span></div>
@@ -432,6 +457,7 @@
     </div>
 
     <script src="i18n.js"></script>
+    <script src="providers.js"></script>
     <script src="popup.js"></script>
 </body>
 </html>

@@ -1,3 +1,4 @@
+importScripts("scripts.js", "providers.js");
 // =========================================================================
 // ASS Subtitle Player - background.js (MV3 service worker)
 // =========================================================================
@@ -77,10 +78,62 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         return true; 
     }
 
+    // A video iframe asks for the file picker to be shown in the top page
+    if (request.type === "OPEN_PICKER_TOP" && sender.tab) {
+        chrome.tabs.sendMessage(sender.tab.id, { type: "SHOW_PICKER_TOP", target: request.target }, { frameId: 0 })
+            .then(res => sendResponse(res || { ok: false }))
+            .catch(() => sendResponse({ ok: false }));
+        return true;
+    }
+
+    // The top-page picker has no video itself: forward the chosen subtitle to all frames of the tab
+    if (request.type === "RELAY_SUBTITLE" && sender.tab) {
+        chrome.tabs.sendMessage(sender.tab.id, {
+            type: "LOAD_SUBTITLE_TEXT", text: request.text, ext: request.ext, name: request.name, target: request.target
+        }).catch(() => {});
+        return;
+    }
+
     if (request.type === "OS_DOWNLOAD") {
         downloadSubtitle(request.file_id)
             .then(data => sendResponse({ ok: true, ...data }))
             .catch(err => sendResponse({ ok: false, error: err.message }));
         return true;
     }
+});
+
+
+// Only explicitly opted-in installations can send subtitle text to the selected provider.
+let aspTranslationRevision = 0;
+const aspActiveRequests = new Set();
+async function aspTranslationAllowed() {
+    const {translationEnabled,isEnabled} = await chrome.storage.local.get(["translationEnabled","isEnabled"]);
+    if (translationEnabled !== true || isEnabled === false) return false;
+    if (chrome.runtime.getManifest().browser_specific_settings?.gecko) {
+        return typeof browser !== "undefined" && !!browser.permissions &&
+            await browser.permissions.contains({data_collection:["websiteContent"]});
+    }
+    return true;
+}
+chrome.storage.onChanged.addListener((changes,area) => {
+    if (area === "local" && (changes.translationEnabled || changes.tl || changes.isEnabled)) {
+        aspTranslationRevision++;
+        for (const controller of aspActiveRequests) controller.abort();
+        if (tlCache) tlCache.clear();
+        chrome.storage.local.remove("tlcache").catch(() => {});
+    }
+});
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.type !== "ASP_TRANSLATE") return;
+    (async () => {
+        if (!(await aspTranslationAllowed())) throw new Error("Translation is disabled or permission is missing");
+        if (!Array.isArray(request.lines) || request.lines.length < 1 || request.lines.length > 12 ||
+            request.lines.some(s => typeof s !== "string" || s.length > 12000)) throw new Error("Invalid translation request");
+        const revision = aspTranslationRevision;
+        const out = await tlTranslate(request.lines, []);
+        if (revision !== aspTranslationRevision) throw new Error("Translation settings changed");
+        if (!(await aspTranslationAllowed())) throw new Error("Translation is disabled");
+        return {ok:true, out};
+    })().then(sendResponse, err => sendResponse({ok:false,error:String(err.message || err)}));
+    return true;
 });
